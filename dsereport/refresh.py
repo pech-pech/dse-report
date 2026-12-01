@@ -79,11 +79,23 @@ def refresh(db_path: str, today: date | None = None) -> dict:
         start = (date.fromisoformat(before) + timedelta(days=1)).isoformat()
         steps.append(_run(app, "backfill", start=start))
     steps.append(_run(app, "refresh"))
-    after = last_session(db_path)
     detail = "; ".join(str(s.get("detail")) for s in steps)
+    ok = all(s.get("ok") for s in steps)
+    # AmarStock left sessions missing (it answered HTTP 400 from 30 Nov 2026): fill them from DSE's own day-end
+    # archive, oldest first and all or nothing, so no later day is ever stored ahead of a missing one
+    from . import dayend
+    try:
+        msg = dayend.fill(app.store)
+    except dayend.DayEndError as e:
+        msg = f"DSE day-end fallback failed: {e}"
+    else:
+        ok = ok or bool(msg) and last_session(db_path) != before
+    if msg:
+        detail += "; " + msg
+    after = last_session(db_path)
     missing = missing_declarations(db_path, after or before or "")
     if missing:
         f = fill_declarations(db_path, missing)
         detail += (f"; dividend declarations: news history of {len(f['read'])} companies with a record date ahead "
                    f"({f['added']} events)" + (f", {len(f['failed'])} failed" if f["failed"] else ""))
-    return {"ok": all(s.get("ok") for s in steps), "detail": detail, "before": before, "after": after}
+    return {"ok": ok, "detail": detail, "before": before, "after": after}
