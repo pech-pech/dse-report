@@ -95,8 +95,32 @@ class DayEndTest(unittest.TestCase):
             dayend.fill(self.store, latest=DAYS[1], get=reader(self.rows, total=9))
         self.assertEqual(self.q("SELECT COUNT(*) FROM prices WHERE date > ?", LAST), [(0,)])
 
+    def test_a_row_with_a_bad_number_is_left_out_and_named(self):
+        for bad in ({"closep": "21"}, {"volume": -1}, {"openp": None}, {"value": None}):
+            with self.subTest(bad=bad):
+                rows = self.rows[:-1] + [row(DAYS[0], "ODD", 5.0, **bad)]
+                msg = dayend.fill(self.store, latest=DAYS[1], get=reader(rows))
+                self.assertIn("left out 1 row with a bad number (ODD)", msg)
+                self.assertEqual(self.q("SELECT COUNT(*) FROM prices WHERE ticker = 'ODD'"), [(0,)])
+                self.assertEqual(self.q("SELECT COUNT(*) FROM prices WHERE ticker = 'BNK1' AND date > ?", LAST), [(2,)])
+                con = sqlite3.connect(self.db)
+                con.execute("DELETE FROM prices WHERE date > ?", (LAST,))
+                con.commit()
+                con.close()
+
+    def test_whole_number_counts_sent_as_decimals_are_read(self):
+        rows = self.rows[:-1] + [row(DAYS[0], "DEC", 5.0, vol=1000.0, trade=3.0)]
+        dayend.fill(self.store, latest=DAYS[1], get=reader(rows))
+        self.assertEqual(self.q("SELECT volume FROM prices WHERE ticker = 'DEC'"), [(1000,)])
+
+    def test_many_bad_rows_store_nothing(self):
+        rows = self.rows[:-1] + [row(DAYS[0], f"ODD{i}", 5.0, closep=None) for i in range(dayend.MAX_SKIPPED + 1)]
+        with self.assertRaises(dayend.DayEndError):
+            dayend.fill(self.store, latest=DAYS[1], get=reader(rows, page_size=50))
+        self.assertEqual(self.q("SELECT COUNT(*) FROM prices WHERE date > ?", LAST), [(0,)])
+
     def test_a_malformed_row_stores_nothing(self):
-        for bad in ({"closep": "21"}, {"date": "2026-09-27x"}, {"high": 1.0, "low": 2.0}, {"volume": -1}, {"tradingCode": ""}):
+        for bad in ({"date": "2026-09-27x"}, {"high": 1.0, "low": 2.0}, {"tradingCode": ""}):
             with self.subTest(bad=bad):
                 rows = self.rows[:-1] + [row(DAYS[0], "ODD", 5.0, **bad)]
                 with self.assertRaises(dayend.DayEndError):

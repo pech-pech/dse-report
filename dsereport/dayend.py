@@ -38,6 +38,7 @@ TIMEOUT = 30
 MAX_BYTES = 4 * 1024 * 1024       # one page of 500 rows is about 45 KB
 MAX_PAGES = 200                   # 60 days x ~630 instruments / 500 a page is about 76
 MAX_PRICE = 1_000_000
+MAX_SKIPPED = 10            # malformed rows left out before the whole read counts as failed
 INDICES = {"dsex": "00DSEX", "ds30": "00DS30"}
 
 
@@ -70,7 +71,13 @@ def _num(x):
 
 
 def _count(x):
+    if isinstance(x, float) and math.isfinite(x) and x.is_integer():
+        x = int(x)
     return isinstance(x, int) and not isinstance(x, bool) and x >= 0
+
+
+class BadRow(DayEndError):
+    """One malformed instrument row: skipped and named in the message, unless there are many."""
 
 
 def _iso(x):
@@ -89,17 +96,33 @@ def _bar(r, start, end):
         raise DayEndError("a day-end row has no valid date or trading code")
     if not all(_num(r.get(f)) for f in ("high", "low", "openp", "closep", "ycp")) \
             or not isinstance(r.get("value"), (int, float)) or not _count(r.get("volume")) or not _count(r.get("trade")):
-        raise DayEndError(f"a day-end row for {code} has a bad number")
-    if not r["volume"] or not r["trade"] or r["closep"] <= 0:
+        raise BadRow(code.strip().upper())
+    if not int(r["volume"]) or not int(r["trade"]) or r["closep"] <= 0:
         return None
     if r["high"] < r["low"]:
         raise DayEndError(f"a day-end row for {code} has its high under its low")
     return db.Bar(code.strip().upper(), day, close=r["closep"], open=r["openp"] or None, high=r["high"] or None,
-                  low=r["low"] or None, ycp=r["ycp"] or None, volume=r["volume"], value=r["value"], trades=r["trade"])
+                  low=r["low"] or None, ycp=r["ycp"] or None, volume=int(r["volume"]), value=r["value"],
+                  trades=int(r["trade"]))
 
 
-def read_span(start, end, get=http_get):
-    """Every traded bar from ``start`` to ``end`` (ISO dates), all pages read; DayEndError on any problem."""
+def _bars(rows, start, end, skipped):
+    out = []
+    for r in rows:
+        try:
+            b = _bar(r, start, end)
+        except BadRow as e:
+            skipped.append(str(e))
+            continue
+        if b:
+            out.append(b)
+    return out
+
+
+def read_span(start, end, get=http_get, skipped=None):
+    """Every traded bar from ``start`` to ``end`` (ISO dates), all pages read; DayEndError on any problem.
+    A few rows with a bad number are left out and their codes added to ``skipped``; more than MAX_SKIPPED fail."""
+    skipped = [] if skipped is None else skipped
     q = lambda page: f"{DAY_END}?{urllib.parse.urlencode({'from': start, 'to': end, 'page': page})}"
     bars, page, total, seen = [], 1, None, 0
     while True:
@@ -110,7 +133,7 @@ def read_span(start, end, get=http_get):
         if d["total"] != total:
             raise DayEndError("DSE's day-end archive changed while it was read")
         seen += len(d["rows"])
-        bars += [b for b in (_bar(r, start, end) for r in d["rows"]) if b]
+        bars += _bars(d["rows"], start, end, skipped)
         if seen >= total or not d["rows"]:
             break
         page += 1
@@ -118,6 +141,8 @@ def read_span(start, end, get=http_get):
             raise DayEndError("DSE's day-end archive has more pages than expected")
     if seen != total:
         raise DayEndError(f"DSE's day-end archive gave {seen} rows of {total}")
+    if len(skipped) > max(MAX_SKIPPED, seen // 50):
+        raise DayEndError(f"{len(skipped)} day-end rows have a bad number (first: {skipped[0]})")
     return bars + _indices(start, end, {b.date for b in bars}, get)
 
 
@@ -157,11 +182,14 @@ def fill(store, latest=None, get=http_get):
     s = span(store.data_version()[1], latest)
     if s is None:
         return None
-    bars = read_span(*s, get=get)
+    skipped = []
+    bars = read_span(*s, get=get, skipped=skipped)
     days = sorted({b.date for b in bars})
     if not days:
         return f"DSE day-end: no sessions from {s[0]} to {s[1]}"
     bars.sort(key=lambda b: (b.date, b.ticker))     # oldest day first
     with store.connect() as con:
         saved = db.upsert_bars(con, bars, SOURCE, overwrite=False)
-    return f"DSE day-end: {len(days)} session{'s' if len(days) > 1 else ''} ({', '.join(days)}), {saved} rows"
+    left = f"; left out {len(skipped)} row{'s' if len(skipped) > 1 else ''} with a bad number ({', '.join(sorted(set(skipped)))})" \
+        if skipped else ""
+    return f"DSE day-end: {len(days)} session{'s' if len(days) > 1 else ''} ({', '.join(days)}), {saved} rows{left}"
